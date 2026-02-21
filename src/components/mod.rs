@@ -184,20 +184,69 @@ impl ComponentsRepos {
             })
             .collect();
 
+        // collect non-xattr repo names so we can detect xattr values that
+        // target an existing repo namespace
+        let repo_names: Vec<&str> = self
+            .repos
+            .iter()
+            .filter(|r| r.name() != "xattr")
+            .map(|r| r.name())
+            .collect();
+
         // build final components map
-        let mut components = HashMap::new();
+        let mut components: HashMap<String, Component> = HashMap::new();
         for ((repo_idx, comp_id), files) in claims {
             let repo = &self.repos[repo_idx];
             let info = repo.component_info(comp_id);
-            let full_name = format!("{}/{}", repo.name(), info.name);
-            components.insert(
-                full_name,
-                Component {
-                    mtime_clamp: info.mtime_clamp,
-                    stability: info.stability,
-                    files,
-                },
-            );
+
+            // if an xattr component value includes a known repo namespace
+            // prefix, use it as the full
+            // component name directly; this allows xattr-claimed files to be
+            // merged into components from other repos
+            let full_name = if repo.name() == "xattr"
+                && let Some(prefix) = repo_names
+                    .iter()
+                    .find(|&&name| info.name.starts_with(&format!("{name}/")))
+            {
+                tracing::debug!(
+                    xattr_value = %info.name,
+                    target_repo = %prefix,
+                    "xattr component targets existing repo namespace"
+                );
+                info.name.to_string()
+            } else {
+                format!("{}/{}", repo.name(), info.name)
+            };
+
+            // if the component already exists (e.g. from the target repo),
+            // merge files into it rather than replacing it; this lets
+            // xattr-claimed files join an existing repo component
+            if let Some(existing) = components.get_mut(&full_name) {
+                tracing::debug!(
+                    component = %full_name,
+                    new_files = files.len(),
+                    "merging files into existing component"
+                );
+                existing.files.extend(files);
+                // prefer whichever source has more meaningful metadata;
+                // RPM components have real mtime_clamp and stability values
+                // while xattr components use defaults (0 / 0.0)
+                if info.mtime_clamp > existing.mtime_clamp {
+                    existing.mtime_clamp = info.mtime_clamp;
+                }
+                if info.stability > existing.stability {
+                    existing.stability = info.stability;
+                }
+            } else {
+                components.insert(
+                    full_name,
+                    Component {
+                        mtime_clamp: info.mtime_clamp,
+                        stability: info.stability,
+                        files,
+                    },
+                );
+            }
         }
 
         // and the catch-all component for anything unclaimed
@@ -406,6 +455,136 @@ mod tests {
             components["xattr/myapp"]
                 .files
                 .contains_key(Utf8Path::new("/opt/myapp/config"))
+        );
+    }
+
+    #[test]
+    fn test_xattr_namespace_prefix_merges_into_rpm() {
+        // when user.component is set to "rpm/bash", the xattr-claimed files
+        // should be merged into the existing rpm/bash component
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+
+        rootfs.create_dir_all("usr/bin").unwrap();
+        rootfs.create_dir_all("usr/lib64").unwrap();
+        rootfs.write("usr/bin/bash", "fake bash").unwrap();
+        rootfs.write("usr/lib64/libc.so.6", "fake libc").unwrap();
+
+        // A generated file not owned by RPM, but tagged to join the bash component
+        rootfs.create_dir_all("opt/bash-cache").unwrap();
+        rootfs.write("opt/bash-cache/data.bin", "cached").unwrap();
+        rootfs
+            .setxattr("opt/bash-cache", XATTR_NAME, b"rpm/bash")
+            .unwrap();
+
+        let files = crate::scan::Scanner::new(&rootfs).scan().unwrap();
+
+        let xattr_repo = xattr::XattrRepo::load(&files, 0).unwrap().unwrap();
+        let packages = rpm_qa::load_from_str(RPM_FIXTURE).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let rpm_repo = rpm::RpmRepo::load_from_packages(packages, now).unwrap();
+
+        let repos: Vec<Box<dyn ComponentsRepo>> = vec![Box::new(rpm_repo), Box::new(xattr_repo)];
+        let loaded = ComponentsRepos {
+            repos,
+            default_mtime_clamp: 0,
+        };
+
+        let components = loaded.into_components(files);
+
+        // RPM-owned file should be in rpm/bash
+        assert!(
+            components["rpm/bash"]
+                .files
+                .contains_key(Utf8Path::new("/usr/bin/bash")),
+            "/usr/bin/bash should belong to rpm/bash"
+        );
+
+        // Xattr-claimed files with "rpm/bash" prefix should be merged into rpm/bash
+        assert!(
+            components["rpm/bash"]
+                .files
+                .contains_key(Utf8Path::new("/opt/bash-cache/data.bin")),
+            "/opt/bash-cache/data.bin should be merged into rpm/bash"
+        );
+        assert!(
+            components["rpm/bash"]
+                .files
+                .contains_key(Utf8Path::new("/opt/bash-cache")),
+            "/opt/bash-cache should be merged into rpm/bash"
+        );
+
+        // There should be no xattr/rpm/bash component
+        assert!(
+            !components.contains_key("xattr/rpm/bash"),
+            "should not create xattr/rpm/bash component"
+        );
+
+        // The merged component should have RPM's metadata, not xattr defaults.
+        // RPM components have non-zero stability and meaningful mtime_clamp.
+        let bash = &components["rpm/bash"];
+        assert!(
+            bash.stability > 0.0,
+            "merged component should have RPM stability, not xattr default"
+        );
+        assert!(
+            bash.mtime_clamp > 0,
+            "merged component should have RPM mtime_clamp, not xattr default"
+        );
+    }
+
+    #[test]
+    fn test_xattr_namespace_prefix_creates_new_component() {
+        // When user.component is set to "rpm/newpkg" and there is no existing
+        // rpm/newpkg component, a new rpm/newpkg component should be created
+        // (not xattr/rpm/newpkg).
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+
+        rootfs.create_dir_all("usr/bin").unwrap();
+        rootfs.write("usr/bin/bash", "fake bash").unwrap();
+
+        rootfs.create_dir_all("opt/newpkg").unwrap();
+        rootfs.write("opt/newpkg/app", "app binary").unwrap();
+        rootfs
+            .setxattr("opt/newpkg", XATTR_NAME, b"rpm/newpkg")
+            .unwrap();
+
+        let files = crate::scan::Scanner::new(&rootfs).scan().unwrap();
+
+        let xattr_repo = xattr::XattrRepo::load(&files, 0).unwrap().unwrap();
+        let packages = rpm_qa::load_from_str(RPM_FIXTURE).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let rpm_repo = rpm::RpmRepo::load_from_packages(packages, now).unwrap();
+
+        let repos: Vec<Box<dyn ComponentsRepo>> = vec![Box::new(rpm_repo), Box::new(xattr_repo)];
+        let loaded = ComponentsRepos {
+            repos,
+            default_mtime_clamp: 0,
+        };
+
+        let components = loaded.into_components(files);
+
+        // Should create rpm/newpkg, not xattr/rpm/newpkg
+        assert!(
+            components.contains_key("rpm/newpkg"),
+            "should create rpm/newpkg component"
+        );
+        assert!(
+            !components.contains_key("xattr/rpm/newpkg"),
+            "should not create xattr/rpm/newpkg component"
+        );
+        assert!(
+            components["rpm/newpkg"]
+                .files
+                .contains_key(Utf8Path::new("/opt/newpkg/app")),
+            "/opt/newpkg/app should belong to rpm/newpkg"
         );
     }
 }

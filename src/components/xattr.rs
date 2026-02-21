@@ -253,4 +253,40 @@ mod tests {
         assert_component(&repo, "/mydir", FileType::Directory, "mycomp");
         assert_component(&repo, "/mydir/link", FileType::Symlink, "mycomp");
     }
+
+    #[test]
+    fn test_xattr_namespace_prefix_preserved() {
+        // Xattr values with repo namespace prefixes (e.g. "rpm/foo") should be
+        // stored as-is by the xattr repo. The namespace prefix interpretation
+        // happens in into_components().
+        let (_tmp, files) = setup_rootfs(|rootfs| {
+            rootfs.create_dir("opt").unwrap();
+            rootfs.create_dir("opt/myapp").unwrap();
+            set_component(rootfs, "opt/myapp", "rpm/python3");
+
+            rootfs.write("opt/myapp/main.pyc", "bytecode").unwrap();
+            rootfs.write("opt/myapp/util.pyc", "bytecode").unwrap();
+        });
+        let repo = XattrRepo::load(&files, 0).unwrap().unwrap();
+
+        // The raw xattr value including namespace prefix is preserved
+        assert_component(
+            &repo,
+            "/opt/myapp",
+            FileType::Directory,
+            "rpm/python3",
+        );
+        assert_component(
+            &repo,
+            "/opt/myapp/main.pyc",
+            FileType::File,
+            "rpm/python3",
+        );
+        assert_component(
+            &repo,
+            "/opt/myapp/util.pyc",
+            FileType::File,
+            "rpm/python3",
+        );
+    }
 }
