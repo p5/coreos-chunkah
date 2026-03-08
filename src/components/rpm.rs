@@ -54,7 +54,9 @@ impl RpmRepo {
             HashMap::new();
 
         let package_count = packages.len();
-        for pkg in packages.into_values() {
+        let mut sorted_packages: Vec<_> = packages.into_values().collect();
+        sorted_packages.sort_by(|a, b| a.name.cmp(&b.name));
+        for pkg in sorted_packages {
             // Use the source RPM as the component name, falling back to package name
             let component_name: &str = match pkg.sourcerpm.as_deref().map(parse_srpm_name) {
                 Some(name) => name,
@@ -102,6 +104,17 @@ impl RpmRepo {
             components,
             path_to_components,
         })
+    }
+}
+
+#[cfg(test)]
+impl RpmRepo {
+    /// Returns an iterator over component names and their (buildtime, stability).
+    /// Used by tests to inspect stability values.
+    pub fn components_iter(&self) -> impl Iterator<Item = (&str, (u64, f64))> {
+        self.components
+            .iter()
+            .map(|(name, (bt, stab))| (name.as_str(), (*bt, *stab)))
     }
 }
 
@@ -641,6 +654,110 @@ mod tests {
 
         let stability = calculate_stability(&changelog_times, buildtime, now).unwrap();
         assert_stability_in_range(stability, 0.0, 0.10);
+    }
+
+    /// Fixture with multi-subpackage SRPMs that have different changelog patterns.
+    ///
+    /// This fixture is designed to expose non-determinism in `load_from_packages`
+    /// caused by HashMap iteration order. Each SRPM has subpackages with different
+    /// `changelog_times`, so whichever subpackage is iterated first determines
+    /// the component's stability value.
+    const SUBPACKAGES_FIXTURE: &str = include_str!("../../tests/fixtures/subpackages.qf");
+
+    /// Fixed "now" timestamp for the subpackages fixture. All changelog entries
+    /// in the fixture are within the 365-day lookback window relative to this.
+    const SUBPACKAGES_NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn test_subpackage_stability_is_deterministic() {
+        // Load the fixture many times. Because rpm_qa::Packages is a HashMap,
+        // iteration order in load_from_packages is non-deterministic. If
+        // subpackages of the same SRPM have different changelog_times, the
+        // stability value depends on which subpackage is seen first.
+        //
+        // This test verifies that stability values are consistent across loads.
+        let mut stability_sets: std::collections::HashMap<String, std::collections::HashSet<u64>> =
+            std::collections::HashMap::new();
+
+        for _ in 0..100 {
+            let packages = rpm_qa::load_from_str(SUBPACKAGES_FIXTURE).unwrap();
+            let repo = RpmRepo::load_from_packages(packages, SUBPACKAGES_NOW).unwrap();
+
+            for (name, (_, stability)) in repo.components.iter() {
+                // Use u64 bits representation to compare exact f64 values
+                let bits = stability.to_bits();
+                stability_sets
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(bits);
+            }
+        }
+
+        for (name, values) in &stability_sets {
+            assert_eq!(
+                values.len(),
+                1,
+                "component {name} has non-deterministic stability: got {} distinct values \
+                 (caused by HashMap iteration order in load_from_packages when \
+                 subpackages of the same SRPM have different changelog_times)",
+                values.len()
+            );
+        }
+    }
+
+    #[test]
+    fn test_subpackage_packing_is_deterministic() {
+        // End-to-end test: load the fixture many times and run the packing
+        // algorithm. Different stability values from HashMap non-determinism
+        // cascade into different merge decisions, producing different layer
+        // groupings from the same input.
+        use crate::packing::{PackItem, calculate_packing};
+
+        let max_layers = 4; // Force merging (we have 5 components)
+        let mut results = std::collections::HashSet::new();
+
+        for _ in 0..100 {
+            let packages = rpm_qa::load_from_str(SUBPACKAGES_FIXTURE).unwrap();
+            let repo = RpmRepo::load_from_packages(packages, SUBPACKAGES_NOW).unwrap();
+
+            // Build pack items sorted by name (matching cmd_build.rs logic)
+            let mut entries: Vec<_> = repo
+                .components_iter()
+                .map(|(name, (_, stability))| (name.to_string(), stability))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let items: Vec<PackItem> = entries
+                .iter()
+                .map(|(_, stability)| PackItem {
+                    size: 50000,
+                    stability: *stability,
+                })
+                .collect();
+
+            let groups = calculate_packing(&items, max_layers);
+
+            // Collect which components end up in which layer
+            let layer_names: Vec<String> = groups
+                .iter()
+                .map(|g| {
+                    let mut names: Vec<_> =
+                        g.indices.iter().map(|&i| entries[i].0.clone()).collect();
+                    names.sort();
+                    names.join(" ")
+                })
+                .collect();
+            results.insert(layer_names);
+        }
+
+        assert_eq!(
+            results.len(),
+            1,
+            "packing produced {} distinct layer groupings from the same input \
+             (caused by HashMap non-determinism in load_from_packages propagating \
+             different stability values into the packing algorithm)",
+            results.len()
+        );
     }
 
     fn build_filemap(rootfs: &Dir) -> crate::components::FileMap {
